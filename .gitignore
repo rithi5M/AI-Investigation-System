@@ -1,0 +1,39 @@
+.venv/
+__pycache__/
+*.py[cod]
+.env
+.env.*
+!.env.example
+
+# Local database and secrets
+*.db
+*.sqlite
+*.sqlite3
+database-password.dpapi
+postgresql/data/
+data/
+instance/
+
+# Investigation evidence and private records
+evidence/
+demo_data/
+uploads/
+
+# Build outputs
+build/
+dist/
+release/
+frontend/node_modules/
+frontend/dist/
+frontend/release/
+
+# Python packaging
+*.spec.bak
+.pytest_cache/
+.mypy_cache/
+
+# OS and editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

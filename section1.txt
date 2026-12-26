@@ -1,0 +1,400 @@
+
+import { useState } from "react";
+import axios from "axios";
+import CytoscapeComponent from "react-cytoscapejs";
+import IpdrNetwork from "./IpdrNetwork";
+import BankNetwork from "./BankNetwork";
+import {
+  Shield, LogOut, LayoutDashboard, FolderOpen, MessageSquare,
+  Activity, Plus, Send, FileText, Phone, Database,
+  ArrowUpRight, Menu, X, RefreshCw, Clock, Users,
+  CreditCard, Network, Download
+} from "lucide-react";
+import "./App.css";
+
+const API = import.meta.env.DEV ? "http://127.0.0.1:8765" : "";
+
+function getEvidenceCount(counts, primaryKey, fallbackKey) {
+  const value = counts?.[primaryKey] ?? counts?.[fallbackKey];
+
+  if (value === undefined || value === null) return "Ã¢â‚¬â€";
+
+  const number = Number(value);
+  return Number.isFinite(number) ? number : "Ã¢â‚¬â€";
+}
+
+function buildGraphElements(records) {
+  const numbers = new Set();
+  const edges = [];
+
+  records.forEach((record, index) => {
+    if (!record.caller || !record.receiver) return;
+
+    numbers.add(String(record.caller));
+    numbers.add(String(record.receiver));
+
+    edges.push({
+      data: {
+        id: `call-${record.id ?? index}`,
+        source: `phone-${record.caller}`,
+        target: `phone-${record.receiver}`,
+        label: record.call_type || "CALL",
+        duration: record.duration_seconds ?? 0,
+        sourceFile: record.source_file || "Unknown",
+        sourceRow: record.source_row ?? "Unknown",
+        callDate: record.call_date || "",
+        callTime: record.call_time || ""
+      }
+    });
+  });
+
+  const nodes = Array.from(numbers).map(number => ({
+    data: {
+      id: `phone-${number}`,
+      label: number
+    }
+  }));
+
+  return [...nodes, ...edges];
+}
+
+const graphStylesheet = [
+  {
+    selector: "node",
+    style: {
+      "background-color": "#315f9e",
+      "border-width": 2,
+      "border-color": "#8db9f5",
+      label: "data(label)",
+      color: "#ffffff",
+      "font-size": 12,
+      "font-weight": 600,
+      "text-valign": "center",
+      "text-halign": "center",
+      width: 65,
+      height: 65,
+      "text-wrap": "wrap",
+      "text-max-width": 90
+    }
+  },
+  {
+    selector: "edge",
+    style: {
+      width: 2,
+      "line-color": "#7795bd",
+      "target-arrow-color": "#7795bd",
+      "target-arrow-shape": "triangle",
+      "curve-style": "bezier",
+      "arrow-scale": 1.2,
+      label: "data(label)",
+      color: "#b8c8dd",
+      "font-size": 9,
+      "text-background-color": "#172438",
+      "text-background-opacity": 0.9,
+      "text-background-padding": 3
+    }
+  },
+  {
+    selector: "node:selected",
+    style: {
+      "background-color": "#168b79",
+      "border-color": "#72e0c4",
+      "border-width": 4
+    }
+  },
+  {
+    selector: "edge:selected",
+    style: {
+      width: 4,
+      "line-color": "#22b99a",
+      "target-arrow-color": "#22b99a"
+    }
+  }
+];
+
+function CdrNetwork({ records }) {
+  const elements = buildGraphElements(records);
+
+  if (!records.length) {
+    return (
+      <div className="network-empty">
+        <Network size={30} />
+        <h3>No CDR connections available</h3>
+        <p>Import CDR records to display the phone network.</p>
+      </div>
+    );
+  }
+
+  if (!elements.some(item => item.data.source)) {
+    return (
+      <div className="network-empty">
+        <p>No valid caller-to-receiver connections found.</p>
+      </div>
+    );
+  }
+
+  return (
+    <div className="network-visual">
+      <CytoscapeComponent
+        elements={elements}
+        stylesheet={graphStylesheet}
+        layout={{
+          name: "cose",
+          animate: false,
+          nodeRepulsion: 6500,
+          idealEdgeLength: 150,
+          gravity: 0.3,
+          padding: 35
+        }}
+        style={{
+          width: "100%",
+          height: "440px"
+        }}
+        cy={cy => {
+          cy.on("tap", "edge", event => {
+            const data = event.target.data();
+
+            console.info("Selected CDR connection:", {
+              caller: data.source.replace("phone-", ""),
+              receiver: data.target.replace("phone-", ""),
+              callType: data.label,
+              durationSeconds: data.duration,
+              sourceFile: data.sourceFile,
+              sourceRow: data.sourceRow,
+              date: data.callDate,
+              time: data.callTime
+            });
+          });
+        }}
+      />
+    </div>
+  );
+}
+
+function App() {
+  const [token, setToken] = useState("");
+  const [user, setUser] = useState(null);
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [reportLoading, setReportLoading] = useState(false);
+
+  // Evidence integrity dashboard state
+  const [integrityData, setIntegrityData] = useState(null);
+  const [integrityLoading, setIntegrityLoading] = useState(false);
+  const [integrityError, setIntegrityError] = useState("");
+  const [integrityHistory, setIntegrityHistory] = useState([]);
+
+  const [cases, setCases] = useState([]);
+  const [selectedCase, setSelectedCase] = useState(null);
+  const [summary, setSummary] = useState(null);
+  const [unified, setUnified] = useState(null);
+  const [cdrRecords, setCdrRecords] = useState([]);
+
+  const [question, setQuestion] = useState("");
+  const [messages, setMessages] = useState([]);
+  const [mobileMenu, setMobileMenu] = useState(false);
+  const [activeTab, setActiveTab] = useState("dashboard");
+  const [timelineFilter, setTimelineFilter] = useState("ALL");
+
+  const [showCreate, setShowCreate] = useState(false);
+  const [newCase, setNewCase] = useState({
+    case_number: "",
+    title: "",
+    description: ""
+  });
+
+  const headers = {
+    Authorization: `Bearer ${token}`
+  };
+
+  async function login(e) {
+    e.preventDefault();
+    setLoading(true);
+    setError("");
+
+    try {
+      const response = await axios.post(`${API}/auth/login`, {
+        username,
+        password
+      });
+
+      const data = response.data;
+      setToken(data.access_token);
+      setUser(data.user);
+      setActiveTab("dashboard");
+
+      await loadCases(data.access_token);
+    } catch (err) {
+      setError(
+        err.response?.data?.detail ||
+        "Unable to connect to backend."
+      );
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function loadCases(accessToken = token) {
+    try {
+      const response = await axios.get(`${API}/cases/`, {
+        headers: {
+          Authorization: `Bearer ${accessToken}`
+        }
+      });
+
+      setCases(response.data);
+    } catch (err) {
+      setError(
+        err.response?.data?.detail ||
+        "Could not load cases."
+      );
+    }
+  }
+
+  async function createCase(e) {
+    e.preventDefault();
+    setError("");
+
+    try {
+      const response = await axios.post(
+        `${API}/cases/`,
+        newCase,
+        { headers }
+      );
+
+      setCases(prev => [response.data, ...prev]);
+      setSelectedCase(response.data);
+
+      setNewCase({
+        case_number: "",
+        title: "",
+        description: ""
+      });
+
+      setShowCreate(false);
+      await loadCaseData(response.data);
+    } catch (err) {
+      setError(
+        err.response?.data?.detail ||
+        "Could not create case."
+      );
+    }
+  }
+
+  async function loadCaseData(caseItem) {
+    setSelectedCase(caseItem);
+    setActiveTab("case");
+    setMessages([]);
+    setSummary(null);
+    setUnified(null);
+    setCdrRecords([]);
+    setIntegrityData(null);
+    setIntegrityHistory([]);
+    setIntegrityError("");
+    setError("");
+
+    try {
+      const [
+        summaryResult,
+        unifiedResult,
+        cdrResult
+      ] = await Promise.all([
+        axios.get(
+          `${API}/cases/${caseItem.id}/analysis/summary`,
+          { headers }
+        ),
+        axios.get(
+          `${API}/cases/${caseItem.id}/analysis/unified`,
+          { headers }
+        ),
+        axios.get(
+          `${API}/cases/${caseItem.id}/analysis/records`,
+          { headers }
+        )
+      ]);
+
+      setSummary(summaryResult.data);
+      setUnified(unifiedResult.data);
+      setCdrRecords(cdrResult.data.records || []);
+
+      try {
+        const historyResult = await axios.get(
+          `${API}/cases/${caseItem.id}/evidence/history`,
+          { headers }
+        );
+        setIntegrityHistory(historyResult.data.history || []);
+      } catch {
+        setIntegrityHistory([]);
+      }
+    } catch (err) {
+      setError(
+        err.response?.data?.detail ||
+        "Case opened, but some analysis data could not be loaded."
+      );
+    }
+  }
+
+  // INTEGRITY_DASHBOARD_ADDED
+  async function scanEvidenceIntegrity() {
+    if (!selectedCase) return;
+
+    setIntegrityLoading(true);
+    setIntegrityError("");
+
+    try {
+      const response = await axios.get(
+        `${API}/cases/${selectedCase.id}/evidence/scan`,
+        { headers }
+      );
+
+      setIntegrityData(response.data);
+
+      try {
+        const historyResult = await axios.get(
+          `${API}/cases/${selectedCase.id}/evidence/history`,
+          { headers }
+        );
+        setIntegrityHistory(historyResult.data.history || []);
+      } catch {
+        setIntegrityError("Scan completed, but scan history could not be loaded.");
+      }
+    } catch (err) {
+      setIntegrityError(
+        err.response?.data?.detail ||
+        "Could not scan evidence integrity."
+      );
+    } finally {
+      setIntegrityLoading(false);
+    }
+  }
+  async function downloadReport() {
+    if (!selectedCase) return;
+
+    setReportLoading(true);
+    setError("");
+
+    try {
+      const response = await axios.get(
+        `${API}/cases/${selectedCase.id}/reports/docx`,
+        {
+          headers,
+          responseType: "blob"
+        }
+      );
+
+      const blob = new Blob(
+        [response.data],
+        {
+          type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        }
+      );
+
+      const url = window.URL.createObjectURL(blob);
+      const link = document.createElement("a");
+
+      link.href = url;
+      link.download = `investigation_report_case_${selectedCase.id}.docx`;
+
+      document.body.appendChild(link);

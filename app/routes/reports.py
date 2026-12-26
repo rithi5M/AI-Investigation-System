@@ -1,0 +1,419 @@
+﻿
+from io import BytesIO
+from datetime import datetime, timezone
+
+from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import StreamingResponse
+from sqlalchemy import select, text
+from sqlalchemy.orm import Session as DbSession
+from docx import Document
+from docx.shared import Inches, Pt, RGBColor
+
+from app.db import get_db
+from app.dependencies import require_roles, verify_case_access
+from app.models import User, InvestigationCase
+
+
+router = APIRouter(
+    prefix="/cases",
+    tags=["Investigation Reports"]
+)
+
+
+def add_heading(document, value, level=1):
+    document.add_heading(str(value), level=level)
+
+
+def add_table(document, headers, rows):
+    table = document.add_table(rows=1, cols=len(headers))
+    table.style = "Table Grid"
+
+    for index, header in enumerate(headers):
+        table.rows[0].cells[index].text = str(header)
+
+    for row in rows:
+        cells = table.add_row().cells
+        for index, value in enumerate(row):
+            cells[index].text = str(value if value is not None else "â€”")
+
+    document.add_paragraph()
+
+
+def source_reference(record):
+    return f"{record.get('source_file', 'Unknown')} | Row {record.get('source_row', 'â€”')}"
+
+
+@router.get("/{case_id}/reports/docx")
+def generate_investigation_report(
+    case_id: int,
+    db: DbSession = Depends(get_db),
+    current_user: User = Depends(
+        require_roles("investigating_officer", "administrator")
+    ),
+):
+    access = db.execute(
+        select(CaseAccess).where(
+            CaseAccess.case_id == case_id,
+            CaseAccess.user_id == current_user.id,
+        )
+    ).scalar_one_or_none()
+
+    if access is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Case not found or access denied."
+        )
+
+    case = db.execute(
+        select(InvestigationCase).where(
+            InvestigationCase.id == case_id
+        )
+    ).scalar_one_or_none()
+
+    if case is None:
+        raise HTTPException(status_code=404, detail="Case not found.")
+
+    cdr = db.execute(
+        text("""
+            SELECT caller, receiver, call_date, call_time,
+                   duration_seconds, call_type, source_file, source_row
+            FROM cdr_records
+            WHERE case_id = :case_id
+            ORDER BY call_date, call_time
+        """),
+        {"case_id": case_id},
+    ).mappings().all()
+
+    ipdr = db.execute(
+        text("""
+            SELECT ip_address, subscriber_number, session_start,
+                   session_end, data_volume_mb, source_file, source_row
+            FROM ipdr_records
+            WHERE case_id = :case_id
+            ORDER BY session_start
+        """),
+        {"case_id": case_id},
+    ).mappings().all()
+
+    caf = db.execute(
+        text("""
+            SELECT subscriber_number, customer_name, address,
+                   id_type, activation_date, source_file, source_row
+            FROM caf_records
+            WHERE case_id = :case_id
+            ORDER BY subscriber_number
+        """),
+        {"case_id": case_id},
+    ).mappings().all()
+
+    bank = db.execute(
+        text("""
+            SELECT account_number, transaction_date, transaction_time,
+                   transaction_type, amount, counterparty_account,
+                   description, source_file, source_row
+            FROM bank_records
+            WHERE case_id = :case_id
+            ORDER BY transaction_date, transaction_time
+        """),
+        {"case_id": case_id},
+    ).mappings().all()
+
+    # Exact subscriber-number matches only.
+    subscriber_map = {
+        record["subscriber_number"]: record
+        for record in caf
+    }
+
+    phone_numbers = set()
+    for record in cdr:
+        phone_numbers.add(record["caller"])
+        phone_numbers.add(record["receiver"])
+
+    subscriber_matches = [
+        (number, subscriber_map[number])
+        for number in sorted(phone_numbers)
+        if number in subscriber_map
+    ]
+
+    ipdr_matches = [
+        record for record in ipdr
+        if record["subscriber_number"] in subscriber_map
+    ]
+
+    document = Document()
+
+    section = document.sections[0]
+    section.top_margin = Inches(0.65)
+    section.bottom_margin = Inches(0.65)
+
+    styles = document.styles
+    styles["Normal"].font.name = "Arial"
+    styles["Normal"].font.size = Pt(9)
+
+    title = document.add_heading(
+        "INVESTIGATION EVIDENCE REPORT", 0
+    )
+    title.alignment = 1
+
+    subtitle = document.add_paragraph(
+        "Locally generated evidence summary"
+    )
+    subtitle.alignment = 1
+
+    document.add_paragraph(
+        f"Report generated (UTC): "
+        f"{datetime.now(timezone.utc).isoformat()}"
+    )
+
+    add_heading(document, "1. Case Information")
+
+    add_table(
+        document,
+        ["Field", "Value"],
+        [
+            ("Case ID", case.id),
+            ("Case Number", case.case_number),
+            ("Title", case.title),
+            ("Description", case.description or "â€”"),
+            ("Status", case.status),
+            ("Generated by", current_user.username),
+        ],
+    )
+
+    add_heading(document, "2. Evidence Summary")
+
+    add_table(
+        document,
+        ["Evidence Type", "Imported Records"],
+        [
+            ("CDR", len(cdr)),
+            ("IPDR", len(ipdr)),
+            ("Subscriber CAF", len(caf)),
+            ("Bank", len(bank)),
+            ("TOTAL", len(cdr) + len(ipdr) + len(caf) + len(bank)),
+        ],
+    )
+
+    add_heading(document, "3. CDR Analysis")
+
+    total_duration = sum(
+        int(record["duration_seconds"]) for record in cdr
+    )
+
+    add_table(
+        document,
+        ["Metric", "Value"],
+        [
+            ("Total call records", len(cdr)),
+            ("Total call duration (seconds)", total_duration),
+            (
+                "Unique phone numbers",
+                len({
+                    number
+                    for record in cdr
+                    for number in (record["caller"], record["receiver"])
+                }),
+            ),
+        ],
+    )
+
+    add_table(
+        document,
+        [
+            "Caller", "Receiver", "Date", "Time",
+            "Duration (sec)", "Type", "Source"
+        ],
+        [
+            (
+                record["caller"],
+                record["receiver"],
+                record["call_date"],
+                record["call_time"],
+                record["duration_seconds"],
+                record["call_type"],
+                source_reference(record),
+            )
+            for record in cdr
+        ],
+    )
+
+    add_heading(document, "4. CDR to Subscriber Matches")
+
+    if subscriber_matches:
+        add_table(
+            document,
+            [
+                "Phone Number", "Customer Name", "Address",
+                "Activation Date", "Source"
+            ],
+            [
+                (
+                    number,
+                    record["customer_name"],
+                    record["address"],
+                    record["activation_date"],
+                    source_reference(record),
+                )
+                for number, record in subscriber_matches
+            ],
+        )
+    else:
+        document.add_paragraph("No exact subscriber matches found.")
+
+    add_heading(document, "5. IPDR Analysis and Subscriber Matches")
+
+    if ipdr_matches:
+        add_table(
+            document,
+            [
+                "Subscriber", "IP Address", "Session Start",
+                "Session End", "Volume (MB)", "Source"
+            ],
+            [
+                (
+                    record["subscriber_number"],
+                    record["ip_address"],
+                    record["session_start"],
+                    record["session_end"],
+                    record["data_volume_mb"],
+                    source_reference(record),
+                )
+                for record in ipdr_matches
+            ],
+        )
+    else:
+        document.add_paragraph(
+            "No exact IPDR-to-subscriber matches found."
+        )
+
+    add_heading(document, "6. Subscriber CAF Records")
+
+    add_table(
+        document,
+        [
+            "Subscriber Number", "Customer", "Address",
+            "ID Type", "Activation Date", "Source"
+        ],
+        [
+            (
+                record["subscriber_number"],
+                record["customer_name"],
+                record["address"],
+                record["id_type"],
+                record["activation_date"],
+                source_reference(record),
+            )
+            for record in caf
+        ],
+    )
+
+    add_heading(document, "7. Bank Transactions")
+
+    add_table(
+        document,
+        [
+            "Account", "Date", "Time", "Type",
+            "Amount", "Counterparty", "Source"
+        ],
+        [
+            (
+                record["account_number"],
+                record["transaction_date"],
+                record["transaction_time"],
+                record["transaction_type"],
+                record["amount"],
+                record["counterparty_account"],
+                source_reference(record),
+            )
+            for record in bank
+        ],
+    )
+
+    add_heading(document, "8. Unified Evidence Timeline")
+
+    timeline = []
+
+    for record in cdr:
+        timeline.append((
+            f"{record['call_date']}T{record['call_time']}",
+            "CDR",
+            f"{record['call_type']}: {record['caller']} to {record['receiver']}",
+            source_reference(record),
+        ))
+
+    for record in ipdr:
+        timeline.append((
+            record["session_start"].isoformat(),
+            "IPDR",
+            f"{record['subscriber_number']} using {record['ip_address']}",
+            source_reference(record),
+        ))
+
+    for record in bank:
+        timeline.append((
+            f"{record['transaction_date']}T{record['transaction_time']}",
+            "BANK",
+            f"{record['transaction_type']} {record['amount']} "
+            f"from {record['account_number']}",
+            source_reference(record),
+        ))
+
+    timeline.sort(key=lambda item: item[0])
+
+    add_table(
+        document,
+        ["Timestamp", "Evidence Type", "Description", "Source"],
+        timeline,
+    )
+
+    add_heading(document, "9. Limitations and Verification Notes")
+
+    limitations = [
+        "This report is generated from records imported into the application.",
+        "Subscriber matches are exact phone-number matches only.",
+        "A subscriber match does not independently establish who used a device.",
+        "Bank accounts are not linked to phone numbers without a verified mapping.",
+        "No inference of guilt or wrongdoing is made by this report.",
+        "All findings require independent investigator verification.",
+        "Source filenames and row references are included for traceability.",
+        "Mixed timezone formats may affect chronological interpretation.",
+        "This document is an investigative working report, not a certified forensic report.",
+    ]
+
+    for item in limitations:
+        document.add_paragraph(item, style="List Bullet")
+
+    add_heading(document, "10. Report Integrity")
+
+    document.add_paragraph(
+        "This document was generated locally by the AI Investigation "
+        "System. It is a derived summary and does not replace original "
+        "evidence files. Original evidence should be preserved and "
+        "verified independently."
+    )
+
+    document.add_paragraph(
+        f"Generated by: {current_user.username}"
+    )
+
+    document.add_paragraph(
+        f"Case ID: {case_id}"
+    )
+
+    output = BytesIO()
+    document.save(output)
+    output.seek(0)
+
+    filename = f"investigation_report_case_{case_id}.docx"
+
+    return StreamingResponse(
+        output,
+        media_type=(
+            "application/vnd.openxmlformats-officedocument."
+            "wordprocessingml.document"
+        ),
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"'
+        },
+    )
+

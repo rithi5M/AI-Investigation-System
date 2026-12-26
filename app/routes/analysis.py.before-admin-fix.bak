@@ -1,0 +1,353 @@
+
+from collections import Counter
+
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, Field
+from sqlalchemy import select, text
+from sqlalchemy.orm import Session as DbSession
+
+from app.db import get_db
+from app.dependencies import require_roles
+from app.models import User, CaseAccess
+
+router = APIRouter(prefix="/cases", tags=["Investigation Analysis"])
+
+
+class ChatQuestion(BaseModel):
+    question: str = Field(min_length=2, max_length=500)
+
+
+def check_case_access(db, case_id, user_id):
+    access = db.execute(
+        select(CaseAccess).where(
+            CaseAccess.case_id == case_id,
+            CaseAccess.user_id == user_id,
+        )
+    ).scalar_one_or_none()
+
+    if access is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Case not found or access denied."
+        )
+
+
+@router.get("/{case_id}/analysis/summary")
+def cdr_summary(
+    case_id: int,
+    db: DbSession = Depends(get_db),
+    current_user: User = Depends(
+        require_roles("investigating_officer")
+    ),
+):
+    check_case_access(db, case_id, current_user.id)
+
+    records = db.execute(
+        text("""
+            SELECT caller, receiver, call_date,
+                   duration_seconds, call_type
+            FROM cdr_records
+            WHERE case_id = :case_id
+            ORDER BY call_date
+        """),
+        {"case_id": case_id},
+    ).mappings().all()
+
+    if not records:
+        return {
+            "case_id": case_id,
+            "total_calls": 0,
+            "total_duration_seconds": 0,
+            "unique_numbers": 0,
+            "top_contacts": [],
+            "daily_activity": [],
+            "message": "No imported CDR records found."
+        }
+
+    contact_counts = Counter()
+    daily_counts = Counter()
+    numbers = set()
+    total_duration = 0
+
+    for record in records:
+        caller = record["caller"]
+        receiver = record["receiver"]
+        day = record["call_date"].isoformat()
+
+        contact_counts[receiver] += 1
+        numbers.update([caller, receiver])
+        daily_counts[day] += 1
+        total_duration += record["duration_seconds"]
+
+    return {
+        "case_id": case_id,
+        "total_calls": len(records),
+        "total_duration_seconds": total_duration,
+        "unique_numbers": len(numbers),
+        "top_contacts": [
+            {"number": number, "calls": count}
+            for number, count in contact_counts.most_common(10)
+        ],
+        "daily_activity": [
+            {"date": day, "calls": count}
+            for day, count in sorted(daily_counts.items())
+        ]
+    }
+
+
+@router.get("/{case_id}/analysis/records")
+def list_cdr_records(
+    case_id: int,
+    db: DbSession = Depends(get_db),
+    current_user: User = Depends(
+        require_roles("investigating_officer")
+    ),
+):
+    check_case_access(db, case_id, current_user.id)
+
+    records = db.execute(
+        text("""
+            SELECT id, caller, receiver, call_date,
+                   call_time, duration_seconds, call_type,
+                   source_file, source_row, source_sha256
+            FROM cdr_records
+            WHERE case_id = :case_id
+            ORDER BY call_date, call_time
+        """),
+        {"case_id": case_id},
+    ).mappings().all()
+
+    return {
+        "case_id": case_id,
+        "total_records": len(records),
+        "records": [
+            {
+                **dict(record),
+                "call_date": record["call_date"].isoformat(),
+                "call_time": record["call_time"].isoformat(),
+            }
+            for record in records
+        ]
+    }
+
+
+@router.post("/{case_id}/chat")
+def investigation_chat(
+    case_id: int,
+    request: ChatQuestion,
+    db: DbSession = Depends(get_db),
+    current_user: User = Depends(
+        require_roles("investigating_officer")
+    ),
+):
+    check_case_access(db, case_id, current_user.id)
+
+    question = request.question.strip()
+    normalized = question.lower()
+
+    def evidence_response(answer, sources=None):
+        return {
+            "case_id": case_id,
+            "question": question,
+            "answer": answer,
+            "sources": sources or [],
+            "mode": "rule_based_evidence_chat",
+            "status": "completed"
+        }
+
+    # 1. Evidence counts
+    if any(word in normalized for word in [
+        "evidence count", "how many records", "record count",
+        "evidence files", "total records"
+    ]):
+        counts = {}
+
+        for table in [
+            "cdr_records",
+            "ipdr_records",
+            "caf_records",
+            "bank_records"
+        ]:
+            count = db.execute(
+                text(
+                    f"SELECT COUNT(*) FROM {table} "
+                    "WHERE case_id = :case_id"
+                ),
+                {"case_id": case_id}
+            ).scalar_one()
+
+            counts[table] = count
+
+        return evidence_response(
+            f"Evidence record counts: {counts}",
+            [{"type": "database_count", "case_id": case_id}]
+        )
+
+    # 2. Subscriber lookup
+    digits = "".join(
+        character for character in question
+        if character.isdigit()
+    )
+
+    if len(digits) >= 7 and any(word in normalized for word in [
+        "subscriber", "owner", "caf", "details", "number"
+    ]):
+        subscriber = db.execute(
+            text("""
+                SELECT subscriber_number, customer_name,
+                       address, id_type, activation_date,
+                       source_file, source_row
+                FROM caf_records
+                WHERE case_id = :case_id
+                  AND subscriber_number = :number
+                LIMIT 1
+            """),
+            {"case_id": case_id, "number": digits}
+        ).mappings().first()
+
+        if not subscriber:
+            return evidence_response(
+                "No exact subscriber record found for this number."
+            )
+
+        return evidence_response(
+            f"Subscriber record: {dict(subscriber)}",
+            [{
+                "source_file": subscriber["source_file"],
+                "source_row": subscriber["source_row"]
+            }]
+        )
+
+    # 3. Bank account lookup
+    if any(word in normalized for word in [
+        "bank", "transaction", "account", "credit", "debit"
+    ]):
+        account_match = db.execute(
+            text("""
+                SELECT account_number
+                FROM bank_records
+                WHERE case_id = :case_id
+                  AND (
+                    :question ILIKE '%' || account_number || '%'
+                    OR :question ILIKE '%' || counterparty_account || '%'
+                  )
+                LIMIT 1
+            """),
+            {"case_id": case_id, "question": question}
+        ).scalar_one_or_none()
+
+        if account_match:
+            transactions = db.execute(
+                text("""
+                    SELECT account_number, transaction_date,
+                           transaction_time, transaction_type,
+                           amount, counterparty_account,
+                           source_file, source_row
+                    FROM bank_records
+                    WHERE case_id = :case_id
+                      AND (
+                        account_number = :account
+                        OR counterparty_account = :account
+                      )
+                    ORDER BY transaction_date, transaction_time
+                """),
+                {"case_id": case_id, "account": account_match}
+            ).mappings().all()
+
+            return evidence_response(
+                f"Found {len(transactions)} transactions involving "
+                f"{account_match}.",
+                [
+                    {
+                        "source_file": row["source_file"],
+                        "source_row": row["source_row"],
+                        "transaction": {
+                            **dict(row),
+                            "transaction_date":
+                                row["transaction_date"].isoformat(),
+                            "transaction_time":
+                                row["transaction_time"].isoformat(),
+                            "amount": str(row["amount"])
+                        }
+                    }
+                    for row in transactions
+                ]
+            )
+
+    # 4. Top contacts
+    if any(word in normalized for word in [
+        "top contact", "frequent contact", "most calls",
+        "maximum calls", "frequently called"
+    ]):
+        records = db.execute(
+            text("""
+                SELECT receiver, COUNT(*) AS calls
+                FROM cdr_records
+                WHERE case_id = :case_id
+                GROUP BY receiver
+                ORDER BY calls DESC, receiver
+                LIMIT 10
+            """),
+            {"case_id": case_id}
+        ).mappings().all()
+
+        return evidence_response(
+            f"Top receiver appearances: {[dict(row) for row in records]}",
+            [{"source_file": "cdr_records", "case_id": case_id}]
+        )
+
+    # 5. Timeline
+    if any(word in normalized for word in [
+        "timeline", "chronology", "sequence of events",
+        "all events", "case events"
+    ]):
+        result = db.execute(
+            text("""
+                SELECT timestamp, event_type, description,
+                       source_file, source_row
+                FROM (
+                    SELECT
+                        (call_date + call_time) AS timestamp,
+                        'CDR_CALL' AS event_type,
+                        caller || ' to ' || receiver AS description,
+                        source_file, source_row
+                    FROM cdr_records
+                    WHERE case_id = :case_id
+
+                    UNION ALL
+
+                    SELECT
+                        transaction_date + transaction_time,
+                        'BANK_TRANSACTION',
+                        transaction_type || ' ' ||
+                        amount::text || ' from ' || account_number,
+                        source_file, source_row
+                    FROM bank_records
+                    WHERE case_id = :case_id
+                ) events
+                ORDER BY timestamp
+                LIMIT 200
+            """),
+            {"case_id": case_id}
+        ).mappings().all()
+
+        return evidence_response(
+            f"Found {len(result)} CDR and bank timeline events.",
+            [
+                {
+                    "timestamp": row["timestamp"].isoformat(),
+                    "event_type": row["event_type"],
+                    "description": row["description"],
+                    "source_file": row["source_file"],
+                    "source_row": row["source_row"]
+                }
+                for row in result
+            ]
+        )
+
+    return evidence_response(
+        "I could not identify a supported query. Try asking about "
+        "evidence counts, subscriber details, bank transactions, "
+        "top contacts, or the case timeline. "
+        "This demo chat does not yet use a language model."
+    )

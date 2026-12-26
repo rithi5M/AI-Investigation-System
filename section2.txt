@@ -1,0 +1,400 @@
+      link.click();
+      link.remove();
+
+      window.URL.revokeObjectURL(url);
+    } catch (err) {
+      let message = "Unable to generate investigation report.";
+
+      if (err.response?.data instanceof Blob) {
+        try {
+          const errorData = JSON.parse(
+            await err.response.data.text()
+          );
+          message = errorData.detail || message;
+        } catch {
+          // Keep default error.
+        }
+      } else {
+        message = err.response?.data?.detail || message;
+      }
+
+      setError(message);
+    } finally {
+      setReportLoading(false);
+    }
+  }
+
+  async function sendQuestion(e) {
+    e.preventDefault();
+
+    if (!question.trim() || !selectedCase) return;
+
+    const currentQuestion = question.trim();
+
+    setMessages(prev => [
+      ...prev,
+      { role: "user", text: currentQuestion }
+    ]);
+
+    setQuestion("");
+
+    try {
+      const response = await axios.post(
+        `${API}/cases/${selectedCase.id}/chat`,
+        { question: currentQuestion },
+        { headers }
+      );
+
+      setMessages(prev => [
+        ...prev,
+        {
+          role: "assistant",
+          text: response.data.answer,
+          sources: response.data.sources || []
+        }
+      ]);
+    } catch (err) {
+      setMessages(prev => [
+        ...prev,
+        {
+          role: "assistant",
+          text:
+            err.response?.data?.detail ||
+            "Unable to process this question."
+        }
+      ]);
+    }
+  }
+
+  async function logout() {
+    try {
+      await axios.post(
+        `${API}/auth/logout`,
+        {},
+        { headers }
+      );
+    } catch {
+      // Clear local session even if server is unavailable.
+    }
+
+    setToken("");
+    setUser(null);
+    setCases([]);
+    setSelectedCase(null);
+    setMessages([]);
+    setSummary(null);
+    setUnified(null);
+    setCdrRecords([]);
+    setIntegrityData(null);
+    setIntegrityHistory([]);
+    setIntegrityError("");
+    setPassword("");
+    setQuestion("");
+    setActiveTab("dashboard");
+  }
+
+  if (!user) {
+    return (
+      <div className="login-page">
+        <div className="login-decoration">
+          <div className="decoration-circle circle-one"></div>
+          <div className="decoration-circle circle-two"></div>
+
+          <div className="login-brand">
+            <div className="brand-icon">
+              <Shield size={27} />
+            </div>
+            <span>AI INVESTIGATION SYSTEM</span>
+          </div>
+
+          <div className="login-message">
+            <span className="eyebrow">
+              SECURE INVESTIGATION WORKSPACE
+            </span>
+
+            <h1>
+              Evidence.<br />
+              Intelligence.<br />
+              <span>Clarity.</span>
+            </h1>
+
+            <p>
+              A local investigation workspace for organising
+              evidence and exploring case information.
+            </p>
+          </div>
+
+          <div className="login-footer">
+            LOCAL DEVELOPMENT PROTOTYPE Ã‚Â· 2026
+          </div>
+        </div>
+
+        <div className="login-form-side">
+          <form className="login-card" onSubmit={login}>
+            <div className="mobile-brand">
+              <Shield size={25} /> INVESTIGATION SYSTEM
+            </div>
+
+            <span className="eyebrow">WELCOME BACK</span>
+            <h2>Officer Login</h2>
+
+            <p className="muted">
+              Sign in to access your investigation workspace.
+            </p>
+
+            <label>Username</label>
+            <input
+              value={username}
+              onChange={e => setUsername(e.target.value)}
+              placeholder="Enter your username"
+              required
+            />
+
+            <label>Password</label>
+            <input
+              type="password"
+              value={password}
+              onChange={e => setPassword(e.target.value)}
+              placeholder="Enter your password"
+              required
+            />
+
+            {error && <div className="error-box">{error}</div>}
+
+            <button
+              className="primary-button login-button"
+              disabled={loading}
+            >
+              {loading ? "Signing in..." : "Sign in securely"}
+              <ArrowUpRight size={18} />
+            </button>
+
+            <div className="login-security">
+              <Shield size={15} />
+              Local backend authentication
+            </div>
+          </form>
+        </div>
+      </div>
+    );
+  }
+
+  const navItems = [
+    {
+      id: "dashboard",
+      label: "Overview",
+      icon: LayoutDashboard
+    },
+    {
+      id: "cases",
+      label: "My Cases",
+      icon: FolderOpen
+    }
+  ];
+
+  const counts = unified?.evidence_counts || {};
+
+  const cdrCount = getEvidenceCount(counts, "cdr_records", "cdr");
+  const ipdrCount = getEvidenceCount(counts, "ipdr_records", "ipdr");
+  const cafCount = getEvidenceCount(counts, "caf_records", "caf");
+  const bankCount = getEvidenceCount(counts, "bank_records", "bank");
+
+  const allCounts = [cdrCount, ipdrCount, cafCount, bankCount];
+
+  const totalEvidence = allCounts.every(
+    value => typeof value === "number"
+  )
+    ? allCounts.reduce((total, value) => total + value, 0)
+    : "Ã¢â‚¬â€";
+
+  return (
+    <div className="app-shell">
+      <aside className={`sidebar ${mobileMenu ? "sidebar-open" : ""}`}>
+        <div className="sidebar-brand">
+          <div className="brand-icon">
+            <Shield size={23} />
+          </div>
+
+          <div>
+            <strong>INVESTIGATION</strong>
+            <span>INTELLIGENCE WORKSPACE</span>
+          </div>
+
+          <button
+            className="mobile-close"
+            onClick={() => setMobileMenu(false)}
+          >
+            <X />
+          </button>
+        </div>
+
+        <div className="nav-caption">WORKSPACE</div>
+
+        {navItems.map(item => (
+          <button
+            key={item.id}
+            className={`nav-item ${
+              activeTab === item.id ? "nav-active" : ""
+            }`}
+            onClick={() => {
+              setActiveTab(item.id);
+              setSelectedCase(null);
+              setMobileMenu(false);
+            }}
+          >
+            <item.icon size={19} />
+            {item.label}
+          </button>
+        ))}
+
+        <div className="nav-caption cases-caption">YOUR CASES</div>
+
+        <div className="sidebar-case-list">
+          {cases.map(item => (
+            <button
+              key={item.id}
+              className={`case-nav-item ${
+                selectedCase?.id === item.id ? "case-nav-active" : ""
+              }`}
+              onClick={() => {
+                loadCaseData(item);
+                setMobileMenu(false);
+              }}
+            >
+              <span className="case-dot"></span>
+              <span>{item.case_number}</span>
+            </button>
+          ))}
+        </div>
+
+        <div className="sidebar-bottom">
+          <div className="user-profile">
+            <div className="avatar">
+              {user.username.slice(0, 1).toUpperCase()}
+            </div>
+
+            <div className="user-info">
+              <strong>{user.username}</strong>
+              <span>Investigating Officer</span>
+            </div>
+
+            <button
+              className="logout-button"
+              onClick={logout}
+              title="Logout"
+            >
+              <LogOut size={18} />
+            </button>
+          </div>
+
+          <div className="offline-indicator">
+            <span></span> LOCAL BACKEND SESSION
+          </div>
+        </div>
+      </aside>
+
+      {mobileMenu && (
+        <div
+          className="mobile-overlay"
+          onClick={() => setMobileMenu(false)}
+        ></div>
+      )}
+
+      <main className="main-content">
+        <header className="topbar">
+          <button
+            className="menu-button"
+            onClick={() => setMobileMenu(true)}
+          >
+            <Menu />
+          </button>
+
+          <div className="breadcrumb">
+            Workspace <span>/</span>{" "}
+            {
+              selectedCase
+                ? selectedCase.case_number
+                : activeTab === "cases"
+                  ? "My Cases"
+                  : "Overview"
+            }
+          </div>
+
+          <div className="topbar-right">
+            <span className="status-pill">
+              <span></span> LOCAL SYSTEM
+            </span>
+
+            <div className="top-avatar">
+              {user.username.slice(0, 1).toUpperCase()}
+            </div>
+          </div>
+        </header>
+
+        <div className="page-content">
+          {error && (
+            <div className="error-box global-error">
+              {error}
+              <button onClick={() => setError("")}>Dismiss</button>
+            </div>
+          )}
+
+          {activeTab === "dashboard" && (
+            <>
+              <div className="page-heading">
+                <div>
+                  <span className="eyebrow">INVESTIGATION OVERVIEW</span>
+                  <h1>Good evening, {user.username}.</h1>
+                  <p>Welcome to your investigation workspace.</p>
+                </div>
+
+                <button
+                  className="primary-button"
+                  onClick={() => setShowCreate(true)}
+                >
+                  <Plus size={18} /> New case
+                </button>
+              </div>
+
+              <div className="stats-grid">
+                <StatCard
+                  icon={FolderOpen}
+                  label="Assigned cases"
+                  value={cases.length}
+                />
+
+                <StatCard
+                  icon={Activity}
+                  label="Open cases"
+                  value={cases.filter(c => c.status === "open").length}
+                />
+
+                <StatCard
+                  icon={Database}
+                  label="Evidence records"
+                  value="Open a case"
+                />
+              </div>
+
+              <section className="content-card">
+                <div className="section-heading">
+                  <div>
+                    <h2>Recent investigations</h2>
+                    <p>Your assigned investigation cases.</p>
+                  </div>
+
+                  <button
+                    className="text-button"
+                    onClick={() => loadCases()}
+                  >
+                    <RefreshCw size={15} /> Refresh
+                  </button>
+                </div>
+
+                <CaseTable cases={cases} onSelect={loadCaseData} />
+              </section>
+            </>
+          )}
+
+          {activeTab === "cases" && (
+            <>

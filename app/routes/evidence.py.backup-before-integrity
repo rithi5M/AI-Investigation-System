@@ -1,0 +1,147 @@
+
+import csv
+import hashlib
+from pathlib import Path
+
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy import select, text
+from sqlalchemy.orm import Session as DbSession
+
+from app.db import get_db
+from app.dependencies import require_roles
+from app.models import User, CaseAccess
+from app.audit import append_audit
+
+router = APIRouter(prefix="/cases", tags=["Evidence Management"])
+
+BASE_DIR = (
+    Path(__file__).resolve().parents[2] / "demo_data"
+).resolve()
+
+MAX_FILE_SIZE = 50 * 1024 * 1024
+
+
+def calculate_sha256(file_path: Path) -> str:
+    digest = hashlib.sha256()
+
+    with file_path.open("rb") as file:
+        for chunk in iter(lambda: file.read(1024 * 1024), b""):
+            digest.update(chunk)
+
+    return digest.hexdigest()
+
+
+@router.get("/{case_id}/evidence/scan")
+def scan_evidence(
+    case_id: int,
+    db: DbSession = Depends(get_db),
+    current_user: User = Depends(
+        require_roles("investigating_officer")
+    ),
+):
+    access = db.execute(
+        select(CaseAccess).where(
+            CaseAccess.case_id == case_id,
+            CaseAccess.user_id == current_user.id,
+        )
+    ).scalar_one_or_none()
+
+    if access is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Case not found or access denied."
+        )
+
+    linked_folder = db.execute(
+        text("""
+            SELECT folder_name
+            FROM case_folders
+            WHERE case_id = :case_id
+        """),
+        {"case_id": case_id},
+    ).scalar_one_or_none()
+
+    if linked_folder is None:
+        raise HTTPException(
+            status_code=404,
+            detail="No folder linked to this case."
+        )
+
+    folder = (BASE_DIR / linked_folder).resolve()
+
+    if not folder.is_relative_to(BASE_DIR):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid folder path."
+        )
+
+    if not folder.exists() or not folder.is_dir():
+        raise HTTPException(
+            status_code=404,
+            detail="Linked folder does not exist."
+        )
+
+    results = []
+
+    for file_path in sorted(folder.iterdir()):
+        if file_path.suffix.lower() != ".csv":
+            continue
+
+        if file_path.is_symlink() or not file_path.is_file():
+            continue
+
+        resolved = file_path.resolve()
+
+        if not resolved.is_relative_to(folder):
+            continue
+
+        if resolved.stat().st_size > MAX_FILE_SIZE:
+            results.append({
+                "file": file_path.name,
+                "status": "rejected",
+                "reason": "File exceeds 50 MB limit."
+            })
+            continue
+
+        try:
+            with resolved.open(
+                "r",
+                encoding="utf-8-sig",
+                newline=""
+            ) as csv_file:
+                reader = csv.reader(csv_file)
+                headers = next(reader, [])
+                row_count = sum(1 for row in reader)
+
+            results.append({
+                "file": file_path.name,
+                "headers": headers,
+                "data_rows": row_count,
+                "sha256": calculate_sha256(resolved),
+                "status": "scanned"
+            })
+
+        except (UnicodeDecodeError, csv.Error, OSError) as error:
+            results.append({
+                "file": file_path.name,
+                "status": "rejected",
+                "reason": str(error)
+            })
+
+    append_audit(
+        db,
+        current_user.id,
+        "evidence.folder_scanned",
+        {
+            "case_id": case_id,
+            "files_found": len(results)
+        }
+    )
+    db.commit()
+
+    return {
+        "case_id": case_id,
+        "folder": linked_folder,
+        "files_found": len(results),
+        "files": results
+    }

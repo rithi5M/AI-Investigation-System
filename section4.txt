@@ -1,0 +1,361 @@
+                    <RecordList
+                      records={unified.ipdr_subscriber_matches}
+                      emptyText="No exact IPDR-to-CAF subscriber matches found."
+                    />
+
+                    <h3 className="subsection-title">
+                      <CreditCard size={17} /> Bank transactions
+                    </h3>
+
+                    <RecordList
+                      records={unified.bank_transactions}
+                      emptyText="No bank transactions found."
+                    />
+                  </>
+                ) : (
+                  <p className="muted">
+                    Unified analysis unavailable. Try Refresh.
+                  </p>
+                )}
+              </section>
+
+              <section className="content-card">
+                <div className="section-heading">
+                  <div>
+                    <h2>
+                      <Clock size={19} /> Unified investigation timeline
+                    </h2>
+                    <p>
+                      Events gathered from the imported evidence records.
+                    </p>
+                  </div>
+
+                  <span className="mode-label">
+                    {unified?.timeline?.length ?? 0} EVENTS
+                  </span>
+                </div>
+
+                {unified?.timeline?.length > 0 ? (
+  <>
+    <div className="timeline-filter-row" style={{display:"flex",flexWrap:"wrap",gap:"8px",marginBottom:"20px"}}>
+      {["ALL","CDR","IPDR","BANK"].map((filter) => (
+        <button
+          key={filter}
+          type="button"
+          onClick={() => setTimelineFilter(filter)}
+          style={{
+            padding:"8px 15px",
+            borderRadius:"8px",
+            border:"1px solid #52739b",
+            background:timelineFilter === filter ? "#315f9e" : "transparent",
+            color:"#ffffff",
+            cursor:"pointer",
+            fontWeight:600
+          }}
+        >
+          {filter === "ALL" ? "All events" : filter}
+        </button>
+      ))}
+    </div>
+    <div className="timeline-list">
+      {unified.timeline
+        .filter((event) => {
+          const type = String(event.event_type || event.type || event.source_type || "").toUpperCase();
+          if (timelineFilter === "ALL") return true;
+          return type.includes(timelineFilter);
+        })
+        .map((event,index) => (
+          <div className="timeline-item" key={index}>
+            <div className="timeline-marker"></div>
+            <div className="timeline-content">
+              <strong>{event.event_type || event.type || event.source_type || "Evidence event"}</strong>
+              <RecordList records={[event]} emptyText="" />
+            </div>
+          </div>
+        ))}
+    </div>
+  </>
+) : (
+  <p className="muted">No timeline events available.</p>
+)}
+              </section>
+
+              <section className="content-card chat-card">
+                <div className="section-heading">
+                  <div>
+                    <h2>
+                      <MessageSquare size={19} /> Evidence chat
+                    </h2>
+                    <p>Ask questions about the imported case evidence.</p>
+                  </div>
+
+                  <span className="mode-label">RULE-BASED MVP</span>
+                </div>
+
+                <div className="chat-messages">
+                  {messages.length === 0 && (
+                    <div className="chat-empty">
+                      <div className="chat-empty-icon">
+                        <MessageSquare size={24} />
+                      </div>
+
+                      <h3>Explore your case evidence</h3>
+                      <p>Ask a question using the available demo evidence.</p>
+
+                      <div className="suggestion-list">
+                        {[
+                          "Show me the evidence count",
+                          "Show bank transactions for DEMO1001",
+                          "Show subscriber details for 9876543210"
+                        ].map(q => (
+                          <button
+                            key={q}
+                            onClick={() => setQuestion(q)}
+                          >
+                            {q} <ArrowUpRight size={14} />
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {messages.map((msg, index) => (
+                    <div
+                      key={index}
+                      className={`chat-message ${msg.role}`}
+                    >
+                      <div className="message-avatar">
+                        {msg.role === "user" ? "U" : <Shield size={17} />}
+                      </div>
+
+                      <div className="message-body">
+                        <strong>
+                          {msg.role === "user"
+                            ? "You"
+                            : "Investigation Assistant"}
+                        </strong>
+
+                        <p>{msg.text}</p>
+
+                        {msg.sources?.length > 0 && (
+                          <div className="source-list">
+                            {msg.sources.map((source, i) => (
+                              <span key={i}>
+                                {source.source_file ||
+                                  source.type ||
+                                  "Evidence source"}
+
+                                {source.source_row
+                                  ? ` Ã‚Â· Row ${source.source_row}`
+                                  : ""}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+
+                <form className="chat-input-area" onSubmit={sendQuestion}>
+                  <input
+                    value={question}
+                    onChange={e => setQuestion(e.target.value)}
+                    placeholder="Ask about the case evidence..."
+                  />
+
+                  <button
+                    className="primary-button send-button"
+                    disabled={!question.trim()}
+                  >
+                    <Send size={17} />
+                  </button>
+                </form>
+
+                <p className="chat-disclaimer">
+                  Prototype: responses use predefined database queries,
+                  not a language model. Verify all findings against
+                  original evidence.
+                </p>
+              </section>
+            </>
+          )}
+        </div>
+      </main>
+
+      {showCreate && (
+        <div className="modal-overlay">
+          <form className="modal-card" onSubmit={createCase}>
+            <div className="modal-heading">
+              <div>
+                <span className="eyebrow">CASE MANAGEMENT</span>
+                <h2>Create investigation</h2>
+              </div>
+
+              <button
+                type="button"
+                className="modal-close"
+                onClick={() => setShowCreate(false)}
+              >
+                <X />
+              </button>
+            </div>
+
+            <label>Case number</label>
+
+            <input
+              required
+              value={newCase.case_number}
+              onChange={e =>
+                setNewCase({
+                  ...newCase,
+                  case_number: e.target.value
+                })
+              }
+              placeholder="e.g. DEMO-002"
+            />
+
+            <label>Case title</label>
+
+            <input
+              required
+              value={newCase.title}
+              onChange={e =>
+                setNewCase({
+                  ...newCase,
+                  title: e.target.value
+                })
+              }
+              placeholder="Investigation title"
+            />
+
+            <label>Description</label>
+
+            <textarea
+              rows="3"
+              value={newCase.description}
+              onChange={e =>
+                setNewCase({
+                  ...newCase,
+                  description: e.target.value
+                })
+              }
+              placeholder="Brief case description"
+            />
+
+            <div className="modal-actions">
+              <button
+                type="button"
+                className="secondary-button"
+                onClick={() => setShowCreate(false)}
+              >
+                Cancel
+              </button>
+
+              <button className="primary-button">
+                Create case <ArrowUpRight size={17} />
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function StatCard({ icon: Icon, label, value }) {
+  return (
+    <div className="stat-card">
+      <div className="stat-icon">
+        <Icon size={20} />
+      </div>
+
+      <span>{label}</span>
+      <strong>{value}</strong>
+    </div>
+  );
+}
+
+function formatValue(value) {
+  if (value === null || value === undefined) return "Ã¢â‚¬â€";
+
+  if (typeof value === "object") {
+    return JSON.stringify(value);
+  }
+
+  return String(value);
+}
+
+function RecordList({ records, emptyText }) {
+  if (!Array.isArray(records) || records.length === 0) {
+    return emptyText ? <p className="muted">{emptyText}</p> : null;
+  }
+
+  return (
+    <div className="record-list">
+      {records.map((record, index) => (
+        <div className="record-item" key={index}>
+          {Object.entries(record).map(([key, value]) => (
+            <div className="record-field" key={key}>
+              <span>{key.replaceAll("_", " ")}</span>
+              <strong>{formatValue(value)}</strong>
+            </div>
+          ))}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function CaseTable({ cases, onSelect }) {
+  if (!cases.length) {
+    return (
+      <div className="empty-state">
+        <FolderOpen size={30} />
+        <h3>No assigned cases</h3>
+        <p>Create a new investigation to get started.</p>
+      </div>
+    );
+  }
+
+  return (
+    <div className="table-scroll">
+      <table className="case-table">
+        <thead>
+          <tr>
+            <th>CASE NUMBER</th>
+            <th>CASE TITLE</th>
+            <th>STATUS</th>
+            <th></th>
+          </tr>
+        </thead>
+
+        <tbody>
+          {cases.map(item => (
+            <tr key={item.id}>
+              <td><strong>{item.case_number}</strong></td>
+              <td>{item.title}</td>
+              <td>
+                <span className="table-status">{item.status}</span>
+              </td>
+              <td>
+                <button
+                  className="open-case-button"
+                  onClick={() => onSelect(item)}
+                >
+                  Open <ArrowUpRight size={15} />
+                </button>
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+export default App;
+
+
+
+
